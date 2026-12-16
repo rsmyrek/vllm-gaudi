@@ -120,7 +120,10 @@ def forward_hpu(self, hidden_states, q, k, weights):
         # Flat int32 index_select: 2-D int64 gathers fail to compile on HPU.
         rows_int, pad_block_row, pad_row = _blk_constants(batch_size, block_index.shape[1], block_size, scores.device)
         flat_index = block_index.flatten().int()
-        padded_scores = torch.cat((scores.masked_fill(~valid, -torch.inf), pad_row))
+        # The index lists the blocks of each row's block table. A block that the async speculative decoding shift
+        # emptied leaves its row (group -1, usage 1, see HPUModelRunner._shift_paged_attn_buffers), so mask it.
+        owned = valid & (block_groups >= 0)[:, None]
+        padded_scores = torch.cat((scores.masked_fill(~owned, -torch.inf), pad_row))
         candidates = padded_scores.index_select(0, flat_index).view(batch_size, -1)
         selected_scores, indices = candidates.topk(self.topk_tokens, dim=-1)
         indices = indices.int()

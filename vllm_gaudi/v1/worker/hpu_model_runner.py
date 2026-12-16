@@ -4651,13 +4651,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             )
 
         indexer_block_index = None
-        if self.dsa_index_topk is not None and num_tokens == 1:
-            index_width = self._dsa_index_width(padded_batch_size, block_list.shape[0],
+        if self.dsa_index_topk is not None:
+            # One index row per query row. With speculative decoding every token of a request is its own row,
+            # and block_tables_list holds the rows in query order, so each row ranks only the blocks it attends.
+            num_rows = padded_batch_size * num_tokens
+            index_width = self._dsa_index_width(num_rows, block_list.shape[0],
                                                 max((len(bt) for bt in block_tables_list), default=0),
                                                 decode_block_size)
             if index_width is not None:
-                indexer_block_index = self._build_dsa_block_index(block_tables_list, padded_batch_size,
-                                                                  block_list.shape[0], index_width)
+                indexer_block_index = self._build_dsa_block_index(block_tables_list, num_rows, block_list.shape[0],
+                                                                  index_width)
 
         if self.interleaved_sliding_window:
             sliding_block_size = (self.sliding_window // decode_block_size)
@@ -7352,8 +7355,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return width if width < num_blocks else None
 
     def _dsa_warmup_req_blocks(self, batch_size, num_blocks, block_size):
-        """Longest-request block counts that make warmup hit every DSA index width of a decode bucket."""
-        if self.dsa_index_topk is None or batch_size <= 1 or self.speculative_config:
+        """Longest-request block counts that make warmup hit every DSA index width of a decode bucket.
+
+        Speculative decoding buckets count token rows, and warmup runs them as that many one-token requests,
+        which index exactly like the rows of requests with drafts. Mamba2 hybrids warm their speculative
+        buckets as multi-token requests instead (and no DSA model is one).
+        """
+        if self.dsa_index_topk is None or batch_size <= 1 or self._mamba_spec_decode:
             return []
         # The default warmup scenario: one block per request for contiguous PA, else an even split.
         default_longest = 1 if self.use_contiguous_pa else cdiv(num_blocks, batch_size)
@@ -7510,7 +7518,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     decode_seq_lengths[0] = min(decode_longest_blocks * decode_block_size, self.max_model_len) - 1
             else:
                 if decode_longest_blocks:
-                    # DSA warmup only; _dsa_warmup_req_blocks yields nothing under speculative decoding.
+                    # DSA warmup only, always with one-token requests (speculative buckets count token rows).
                     assert decode_num_tokens == 1
                     other_blocks = min(decode_num_blocks - decode_longest_blocks,
                                        (decode_bs - 1) * decode_longest_blocks)

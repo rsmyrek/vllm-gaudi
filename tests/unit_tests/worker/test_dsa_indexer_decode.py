@@ -14,6 +14,7 @@ from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner
 def _runner(use_contiguous_pa=False, max_model_len=131072):
     runner = SimpleNamespace(dsa_index_topk=2048,
                              speculative_config=None,
+                             _mamba_spec_decode=False,
                              use_contiguous_pa=use_contiguous_pa,
                              max_model_len=max_model_len,
                              attn_block_size=128,
@@ -166,3 +167,115 @@ def test_dsa_warmup_scenarios_run_target_width(use_contiguous_pa, max_model_len)
                     (batch_size, num_blocks, longest, blocks)
                 if not use_contiguous_pa:
                     assert sum(blocks) <= num_blocks, (batch_size, num_blocks, longest, blocks)
+
+
+def test_dsa_warmup_req_blocks_speculative_decoding():
+    # Speculative decoding warms token rows as one-token requests, so it warms the same widths.
+    runner = _runner(max_model_len=204800)
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
+    assert runner._dsa_warmup_req_blocks(32, 1280, 128) == [16, 256, 1024, 1025]
+    plain = _runner(max_model_len=204800)
+    assert runner._dsa_warmup_req_blocks(64, 2560, 128) == plain._dsa_warmup_req_blocks(64, 2560, 128)
+    # Mamba2 hybrids warm speculative buckets as multi-token requests; the longest-request scenarios don't apply.
+    runner._mamba_spec_decode = True
+    assert runner._dsa_warmup_req_blocks(32, 1280, 128) == []
+
+
+def test_build_dsa_block_index_speculative_rows():
+    # Two requests with one draft each, in query order: request 0's rows share its blocks, request 1's second token
+    # starts a new block. The padded third request has no rows in block_tables.
+    runner = _runner()
+    tables = [[7, 3], [7, 3], [9, 1], [9, 1, 4]]
+    index = runner._build_dsa_block_index(tables, 6, 9, 16)
+    assert index.shape == (6, 16)
+    assert index[0, :2].tolist() == [0, 1] and index[1, :2].tolist() == [2, 3]
+    assert index[2, :2].tolist() == [4, 5] and index[3, :3].tolist() == [6, 7, 8]
+    assert (index[4] == 9).all() and (index[5] == 9).all() and (index[3, 3:] == 9).all()
+    # The per-row width comes from the longest row, as without drafts.
+    assert runner._dsa_index_width(6, 16, max(len(t) for t in tables), 128) is None
+    assert runner._dsa_index_width(16, 1024, 41, 128) == 64
+
+
+def _speculative_rows(last_usage, per_request=24, block_size=128):
+    """Block tables and usage of two rows per request (one draft): the rows of a request attend the same physical
+    blocks and differ in the last block's usage, or in one extra block when the draft crosses a block boundary."""
+    physical = torch.randperm(len(last_usage) * (per_request + 1) + 8).tolist()
+    tables, usage = [], []
+    for r, last in enumerate(last_usage):
+        own = physical[r * (per_request + 1):(r + 1) * (per_request + 1)]
+        tables.append(own[:per_request])
+        usage.append([block_size] * (per_request - 1) + [last])
+        if last == block_size:
+            tables.append(own[:per_request + 1])
+            usage.append([block_size] * per_request + [1])
+        else:
+            tables.append(own[:per_request])
+            usage.append([block_size] * (per_request - 1) + [last + 1])
+    return physical, tables, usage
+
+
+def _per_row_and_batch_wide(monkeypatch, compiled, tables, blocks, groups, usage, cache, block_size=128, topk=2048):
+    """Top-k slots of every row with the batch-wide path and with the per-row index, sorted per row."""
+    num_rows = len(tables)
+    index = _runner()._build_dsa_block_index(tables, num_rows, blocks.numel(), 64)
+    query = torch.randn(num_rows, 32, 128, dtype=torch.bfloat16, device='hpu')
+    weights = torch.rand(num_rows, 32, device='hpu')
+    context = SimpleNamespace(attn_metadata=None)
+    monkeypatch.setattr(indexer, 'get_forward_context', lambda: context)
+    operation = torch.compile(indexer.forward_hpu, backend='hpu_backend', fullgraph=True) if compiled \
+        else indexer.forward_hpu
+    selections = []
+    for block_index in (None, index.to('hpu')):
+        state = SimpleNamespace(topk_tokens=topk,
+                                topk_indices_buffer=torch.empty(num_rows, topk, device='hpu', dtype=torch.int32),
+                                k_cache=SimpleNamespace(kv_cache=cache),
+                                skip_k_cache_insert=True)
+        context.attn_metadata = SimpleNamespace(is_prompt=False,
+                                                block_size=block_size,
+                                                slot_mapping=torch.zeros(num_rows, dtype=torch.long, device='hpu'),
+                                                block_list=blocks.to('hpu'),
+                                                block_groups=groups.to('hpu'),
+                                                block_usage=usage.to('hpu'),
+                                                indexer_block_index=block_index)
+        selections.append(operation(state, query, query, None, weights).cpu().sort(dim=-1).values)
+    return selections
+
+
+@pytest.mark.parametrize('compiled', [False, True])
+def test_decode_per_row_index_matches_batch_wide_speculative_rows(compiled, monkeypatch):
+    # Request 0's draft crosses a block boundary.
+    torch.manual_seed(11)
+    block_size, topk = 128, 2048
+    physical, tables, usage = _speculative_rows([block_size, 37, 90])
+    blocks = torch.tensor([b for t in tables for b in t])
+    groups = torch.tensor([row for row, t in enumerate(tables) for _ in t])
+    usage = torch.tensor([u for row in usage for u in row], dtype=torch.float32)
+    cache = torch.randn((max(physical) + 1) * block_size, 128, dtype=torch.bfloat16, device='hpu')
+    batch_wide, per_row = _per_row_and_batch_wide(monkeypatch, compiled, tables, blocks, groups, usage, cache)
+    assert (batch_wide >= 0).sum() == len(tables) * topk
+    torch.testing.assert_close(per_row, batch_wide, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('compiled', [False, True])
+def test_decode_per_row_index_skips_blocks_the_async_shift_emptied(compiled, monkeypatch):
+    # Async scheduling counted request 0's draft of the previous step as accepted, but it was rejected: its rows move
+    # back one position, so its second row leaves the block its draft crossed into. That block keeps usage 1 with
+    # group -1, while the row's block table, which the per-row index is built from, still lists it.
+    torch.manual_seed(13)
+    block_size = 128
+    physical, tables, usage = _speculative_rows([block_size, 37, 90])
+    blocks = torch.tensor([b for t in tables for b in t])
+    groups = torch.tensor([row for row, t in enumerate(tables) for _ in t])
+    ends = torch.tensor([(len(t) - 1 - b) * block_size + u[-1] for t, u in zip(tables, usage) for b in range(len(t))],
+                        dtype=torch.int32)
+    row_shifts = torch.tensor([1, 1, 0, 0, 0, 0], dtype=torch.int32)
+    usage, groups = HPUModelRunner._shift_paged_attn_buffers(
+        torch.tensor([u for row in usage for u in row], dtype=torch.float32), groups, ends, row_shifts, block_size)
+    emptied = tables[1][-1]
+    assert groups[len(tables[0]) + len(tables[1]) - 1] == -1
+    cache = torch.randn((max(physical) + 1) * block_size, 128, dtype=torch.bfloat16)
+    # A stale key that would win every row's top-k.
+    cache[emptied * block_size] = 64.0
+    batch_wide, per_row = _per_row_and_batch_wide(monkeypatch, compiled, tables, blocks, groups, usage, cache.to('hpu'))
+    assert not (batch_wide == emptied * block_size).any()
+    torch.testing.assert_close(per_row, batch_wide, rtol=0, atol=0)
