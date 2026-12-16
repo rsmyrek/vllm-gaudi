@@ -45,12 +45,14 @@ class HpuEagleProposer(EagleProposer):
             attn_metadata=common_attn_metadata,
         )
 
-        # All MTP related method names are now unified to "mtp"
-        if self.method == "mtp":
+        # EAGLE drafters, and the MTP drafters listed in model_returns_tuple() (DeepSeek, GLM, Kimi, ...), return
+        # (hidden states for the logits, hidden states for the next draft step); other MTP drafters return one tensor.
+        returns_tuple = self.model_returns_tuple()
+        if returns_tuple:
+            last_hidden_states, hidden_states = ret_hidden_states
+        else:
             last_hidden_states = ret_hidden_states
             hidden_states = last_hidden_states
-        else:
-            last_hidden_states, hidden_states = ret_hidden_states
         last_hidden_states = last_hidden_states.view(-1, last_hidden_states.shape[-1])
         sample_hidden_states = last_hidden_states[last_token_indices]
         logits = self.model.compute_logits(sample_hidden_states)
@@ -64,7 +66,7 @@ class HpuEagleProposer(EagleProposer):
         target_positions = target_positions.view(-1)
         # [batch_size]
         positions = target_positions[last_token_indices]
-        if self.method == "mtp":
+        if self.method == "mtp" and not returns_tuple:
             hidden_states = target_hidden_states.view(-1, target_hidden_states.shape[-1])
         else:
             hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
@@ -113,11 +115,11 @@ class HpuEagleProposer(EagleProposer):
                 inputs_embeds=inputs_embeds,
                 attn_metadata=attn_metadata,
             )
-            if self.method == "mtp":
+            if returns_tuple:
+                last_hidden_states, hidden_states = ret_hidden_states
+            else:
                 last_hidden_states = ret_hidden_states
                 hidden_states = ret_hidden_states
-            else:
-                last_hidden_states, hidden_states = ret_hidden_states
 
             # The shape of the returned hidden_states and last_hidden_states:
             # [batch_size, 1, hidden_size]
