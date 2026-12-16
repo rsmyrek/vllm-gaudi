@@ -46,3 +46,39 @@ def test_partial_acceptance_of_several_drafts():
     hidden_states_indices, last_token_indices = _prepare([2, 2], [[4, 5, -1], [6, 7, 8]])
     assert last_token_indices.tolist() == [1, 5]
     assert hidden_states_indices.tolist() == [0, 1, -1, 3, 4, 5]
+
+
+class _Drafter:
+    """Stands in for the draft model: returns a fixed output and uses hidden states as logits."""
+
+    def __init__(self, output):
+        self.output = output
+
+    def __call__(self, **kwargs):
+        return self.output
+
+    def compute_logits(self, hidden_states):
+        return hidden_states
+
+
+def _propose_one(output, returns_tuple, method="mtp"):
+    proposer = types.SimpleNamespace(method=method,
+                                     model=_Drafter(output),
+                                     num_speculative_tokens=1,
+                                     model_returns_tuple=lambda: returns_tuple)
+    target_hidden_states = torch.zeros(4, 3, device=DEVICE)
+    last_token_indices = torch.tensor([1, 3], device=DEVICE)
+    return HpuEagleProposer.propose(proposer, None, None, target_hidden_states, last_token_indices, None, None,
+                                    None).cpu()
+
+
+def test_mtp_drafter_returning_a_tuple_samples_from_the_logits_hidden_states():
+    # DeepSeek / GLM MTP return (hidden states for the logits, hidden states for the next draft step).
+    logits_hidden = torch.tensor([[0., 0., 1.], [1., 0., 0.], [0., 0., 1.], [0., 1., 0.]], device=DEVICE)
+    next_step_hidden = torch.flip(logits_hidden, dims=[1])
+    assert _propose_one((logits_hidden, next_step_hidden), returns_tuple=True).tolist() == [[0], [1]]
+
+
+def test_mtp_drafter_returning_one_tensor():
+    hidden = torch.tensor([[0., 0., 1.], [0., 0., 1.], [1., 0., 0.], [0., 1., 0.]], device=DEVICE)
+    assert _propose_one(hidden, returns_tuple=False).tolist() == [[2], [1]]
