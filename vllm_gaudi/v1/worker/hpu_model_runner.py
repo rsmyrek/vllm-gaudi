@@ -6781,12 +6781,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.model = self._compile(self.model)
 
     def _maybe_compile_drafter(self):
-        """Compile the drafter's decoder layers like the target's (Mamba2 hybrids).
+        """Compile the drafter's decoder layers like the target's.
 
-        The MTP head of a Mamba2 hybrid (e.g. NemotronHMTP) runs the target's
-        non-gated MoE, which HPU implements only in the graph lowering, so it
-        cannot run eagerly. Its layers sit in an nn.ModuleDict, which
-        _regional_compilation does not treat as regions.
+        MTP drafters keep their layers in an nn.ModuleDict, which
+        _regional_compilation does not treat as regions. The MTP head of a
+        Mamba2 hybrid (e.g. NemotronHMTP) is always compiled: it runs the
+        target's non-gated MoE, which HPU implements only in the graph
+        lowering, so it cannot run eagerly. Other drafters are compiled with
+        compile_drafter (VLLM_HPU_COMPILE_DRAFTER), on by default for GLM-5.2.
 
         The embedding it shares with the target is compiled too: the drafter
         took the module before _regional_compilation wrapped the target's
@@ -6797,7 +6799,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         it then drops every cached recipe on each insert, and each graph launch
         deserializes its recipe again.
         """
-        if (not self._mamba_spec_decode or not hasattr(self.drafter, "model") or is_fake_hpu()
+        # Without speculative decoding the runner has no drafter.
+        if (not (self._mamba_spec_decode or get_config().compile_drafter)
+                or not hasattr(getattr(self, "drafter", None), "model") or is_fake_hpu()
                 or htorch.utils.internal.is_lazy() or self.vllm_config.model_config.enforce_eager):
             return
         drafter = self.drafter.model.model if isinstance(self.drafter.model, HpuModelAdapter) else self.drafter.model

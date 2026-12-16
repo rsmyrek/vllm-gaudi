@@ -138,6 +138,11 @@ def get_features():
               All(ModelType('nemotron_h'), Disabled('use_contiguous_pa')),
               env_var='VLLM_HPU_ASYNC_SPEC_DECODE',
               env_var_type=boolean),
+        # Compile the drafter's decoder layers, and the embedding it shares with
+        # the target, like the target (see HPUModelRunner._maybe_compile_drafter).
+        # On by default for the MTP heads validated with it. Mamba2 hybrids
+        # compile their drafter regardless: its MoE runs only in the graph lowering.
+        Value('compile_drafter', ModelType('glm_moe_dsa'), env_var='VLLM_HPU_COMPILE_DRAFTER', env_var_type=boolean),
         Value('track_graph_compilation', False, env_var='PT_HPU_METRICS_GC_DETAILS', env_var_type=boolean),
         Value('per_token_kv_scaling_support',
               All(VersionRange(">=1.24.0.350"), MinPackageVersion("neural_compressor_pt", "3.7")),
